@@ -1,0 +1,136 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+\title{Who Is Central? PageRank on Under-Studied Wikipedia Editions\\[4pt]
+\large Algorithms for Massive Datasets -- Project report (A.Y.\ 2025/26)}
+\author{Nada Bou Kanaan\\
+\small Master in Computer Science}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{Introduction}
+Most studies about ranking and bias in Wikipedia look at the big European editions, especially English. In this project I wanted to look at editions that are studied much less, such as Greek, Turkish, Arabic or Chinese, and ask a simple question: \emph{who are the most central people there?} In particular, I check whether Western figures are favoured, whether women appear at the top as often as they should, and how much ancient figures weigh.
+
+To measure centrality I implemented \textbf{PageRank} from scratch, following the course (MMDS, ch.~5), and ran it on the full link graph of each edition. I analysed \textbf{Greek} and \textbf{Turkish} completely, and \textbf{Arabic} only partially, because of its size.
+
+\section{Dataset}
+I used two sources:
+\begin{itemize}
+\item the \textbf{Wikipedia SQL dumps} of 1 December 2026, from which I took six tables: \texttt{page}, \texttt{redirect}, \texttt{linktarget}, \texttt{pagelinks}, \texttt{templatelinks} and \texttt{page\_props};
+\item \textbf{Wikidata}, queried through QLever on 7--8 December 2026, to find out which articles are about people and to get their gender, year of birth, citizenship and country of birth.
+\end{itemize}
+
+\begin{center}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Edition & Dump size & Articles & Links & Links without templates & People \\
+\midrule
+Greek & 142 MB & 275{,}689 & 13.8 M & 6.2 M & 80{,}133 \\
+Turkish & 615 MB & 711{,}893 & 57.1 M & 11.8 M & 143{,}384 \\
+Arabic (partial) & 1.9 GB & 1{,}341{,}202 & 151.4 M & -- & 561{,}458 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+To make the notebook easy to check, by default it runs the Greek and Turkish editions using only 10\% of the links (\texttt{SAMPLE\_FRAC = 0.1}). All the results in this report come from the same code run on the full graphs (\texttt{SAMPLE\_FRAC = 1.0}), and are saved in the \texttt{results/} folder of the repository.
+
+\section{Data organization}
+The dump files are compressed with gzip, which means they can only be read from the beginning to the end, not in parallel. So I read each file \textbf{only once, line by line}, kept only the rows and columns I needed, and saved them in \textbf{Parquet}, a compact format that Spark can read in parallel. Writing in blocks of one million rows keeps memory use low, whatever the size of the file. After this step, everything else (joins and PageRank) runs in \textbf{Spark}. Each step saves its result, so if the notebook is run again, finished steps are skipped.
+
+\section{Pre-processing}
+\textbf{Building the graph.} The nodes are the articles, without redirects. Each link is turned into an edge with a few \textbf{joins by key}, as seen in the MapReduce part of the course (MMDS, ch.~2): from the link to the title of its target, and from the title to the final article, following the redirect if there is one. I removed links to missing pages, self-loops and duplicates.
+
+\textbf{Removing template links.} Many links are not written by the editors in the text: they come from \textbf{templates}, blocks written once and repeated in many articles (navigation boxes, library codes, citation boxes). A link $A \to B$ comes from a template if $A$ uses a template $T$ and $T$ contains a link to $B$. I found these links with a join between \texttt{templatelinks} and the links of the template pages, and removed them. They turned out to be \textbf{55\%} of the Greek links and \textbf{79\%} of the Turkish ones. This method also removes a link written in the text if the same link is in a template; I accepted this approximation because it needs only joins on the tables, without reading the full text of the articles.
+
+\textbf{People and their groups.} I found the people with \textbf{one query per edition} to Wikidata (``all humans with an article in this edition''). My first attempt sent 548 smaller queries and took one hour for Greek alone. I placed each person in one of five groups using citizenship, or the country of birth if citizenship was missing: \textbf{G} (Greece, Cyprus), \textbf{T} (Turkey), \textbf{A} (Arab League), \textbf{W} (rest of the West), \textbf{O} (others). Two rules were important:
+\begin{itemize}
+\item the Ottoman Empire does not decide the group, since it included Greeks, Turks and Arabs;
+\item people with two different groups count half in each (for example the poet Cavafy, 0.5 G and 0.5 A).
+\end{itemize}
+For the groups I only used people born after 1453, because labels like ``Western'' or ``Turkish'' make little sense for ancient figures.
+
+\section{Algorithms}
+\textbf{PageRank.} I implemented the complete algorithm of the course, with $\beta = 0.85$. In each iteration every page gives $\beta r_i / d_i$ to each of its $d_i$ links, and the part of the rank that is ``lost'' (teleport and dead ends) is shared equally among all pages:
+\[
+r'_j = \sum_{i\to j} \beta\,\frac{r_i}{d_i}, \qquad S = \sum_j r'_j, \qquad r_j = r'_j + \frac{1-S}{N}.
+\]
+The graph is stored as a list of edges with weight $1/d_i$ (the sparse representation of the slides), so the full $N \times N$ matrix is never built. Each iteration is a \textbf{map} step (every edge sends its contribution to its target) followed by a \textbf{reduce} step (the contributions are summed for each page), and the code follows the structure of the PageRank example included in Spark. I stop when the change between two iterations is below $10^{-7}$. To check the implementation, I reproduced the examples of the slides: $7/33, 5/33, 21/33$ with a spider trap and $35/81, 25/81, 21/81$ with a dead end.
+
+\textbf{Representation ratio.} To see if a group is favoured, I compare its share among the top $k$ people with its share among all people. A value of 1 means fair representation, above 1 means the group is favoured, below 1 that it is disadvantaged.
+
+\textbf{Spam mass.} While looking at the results, I noticed that template pages behave like the \textbf{link farms} seen in the course: they are linked from hundreds of thousands of articles and pass their very high PageRank to the few pages they link. To measure this, I used the \textbf{spam mass} of the course, $(r - r^{+})/r$, where $r$ is the PageRank with all links and $r^{+}$ the PageRank without template links. A value close to 1 means that a person is central only because of templates.
+
+\section{Scalability}
+The reading step keeps memory low because it processes one line at a time: it handled up to 183 million rows for Arabic. Each PageRank iteration goes once over all the edges, so the time grows linearly with their number: about 0.9 seconds for every million edges, plus a fixed cost for each iteration that depends on the number of pages. For example, one iteration took 11 seconds on the Greek graph without templates (6.2 M edges), 22 seconds on the Turkish one (11.8 M) and 65 seconds on the full Turkish graph with all links (57 M). With the default settings of the notebook (10\% of the edges), one PageRank takes about 5 minutes for Greek and 8 minutes for Turkish.
+
+I also tried using only part of the edges, chosen at random. With 10\%, 25\% and 50\% of the edges, the ranking of people stays similar to the full one (Spearman correlation 0.73, 0.85 and 0.93). The 10\% sample is good enough to check the code quickly, but it can change the very top of the ranking, so for the results I used the full graphs.
+
+The public Wikidata service cuts the answer without any error message when a query takes more than 60 seconds: two identical queries gave me 55{,}568 and 67{,}537 people. For this reason I used QLever, which answered in a few seconds.
+
+\section{Experiments}
+I ran the following experiments:
+\begin{itemize}
+\item tested PageRank on the examples of the slides;
+\item analysed Greek and Turkish on the full graph without template links;
+\item compared PageRank with and without template links using the spam mass;
+\item measured time and quality of the samples on Greek;
+\item ran Arabic on a 10\% sample with all the links;
+\item checked that the Greek PageRank was identical in three different runs.
+\end{itemize}
+
+\section{Results and discussion}
+\textbf{Templates change the ranking.} In the top 100 people of the graph with all links, those with spam mass above 0.5 were \textbf{6 in Greek and 35 in Turkish}. In Turkish, the most central people were Wikimedia executives and Internet figures, and they fall far down without templates: Lila Tretikov from 3rd to 91{,}334th, Erik M\"oller from 9th to 111{,}261st, Jimmy Wales from 4th to 1{,}051st. In Arabic, the top was full of authors of dictionaries, probably linked by citation templates. For this reason all the results below use the graph without template links.
+
+Without templates, the top of the Turkish ranking becomes much more reasonable: Atat\"urk (3rd), Erdo\u{g}an (5th), Muhammad (9th), Mehmed II (10th) and several Ottoman sultans in the top 20. A few names linked to templates are still there (Melvil Dewey 1st, Aaron Swartz 2nd, Carl Linnaeus 14th): some templates create their links through small programs (Lua modules), and these links are not removed by my method. In Greek, the top is dominated by ancient figures (Aristotle, Plato, Alexander the Great, Herodotus).
+
+\begin{center}
+\small
+\begin{tabular}{lcc}
+\toprule
+Ratio at $k = 100$ / $1{,}000$ & Greek & Turkish \\
+\midrule
+Western (W) & 1.30 / 1.13 & 1.19 / 1.17 \\
+Own group (G / T) & 0.74 / 0.90 & 1.02 / 1.15 \\
+Arab world (A) & 0 / 0.56 & 0.39 / 0.47 \\
+Women (contemporary) & 0.14 / 0.32 & 0.28 / 0.36 \\
+Ancient figures & 5.63 / 3.05 & 8.46 / 6.89 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+\item \textbf{Western figures are favoured at the top in both editions.} Neither edition puts its own modern figures above them, although Turkish figures reach a fair share sooner than Greek ones.
+\item \textbf{The Arab world is under-represented} in both.
+\item \textbf{Women are strongly under-represented}, even when I look only at contemporary people: they are about 3\% of the Greek top 100, against 21\% of all people. So the gap is not caused by the many ancient (male) figures at the top.
+\item \textbf{Ancient figures dominate} both rankings, especially in Turkish.
+\item In the partial Arabic results the opposite happens for the own group: Arab figures are favoured at the top (1.15 / 1.83), even though they are only 8.7\% of all people.
+\end{itemize}
+
+\section*{References}
+\small
+\begin{itemize}[leftmargin=*]
+\item D.~Malchiodi. \emph{Algorithms for Massive Datasets}, lecture notes, Universit\`a degli Studi di Milano, A.Y.\ 2025/26.
+\item P.~Boldi, F.~Furia, S.~Vigna. Ten Years of Open Wikipedia Ranking. \emph{WWW Companion}, 2025.
+\item S.~Brin, L.~Page, R.~Motwani, T.~Winograd. The PageRank Citation Ranking: Bringing Order to the Web, 1998.
+\item C.~Consonni, D.~Laniado, A.~Montresor. WikiLinkGraphs: A Complete, Longitudinal and Multi-Language Dataset of the Wikipedia Link Networks, 2019.
+\item Y.-H.~Eom et al. Interactions of Cultures and Top People of Wikipedia from Ranking of 24 Language Editions. \emph{PLOS ONE}, 2015.
+\item L.~Kriv\'a, M.~Coscia. Traces of unequal entry requirement for illustrious people on Wikipedia based on their gender, 2024.
+\item J.~Leskovec, A.~Rajaraman, J.~D.~Ullman. \emph{Mining of Massive Datasets}, ch.~2 and 5.
+\end{itemize}
+
+\normalsize
+\end{document}
